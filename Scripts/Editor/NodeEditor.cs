@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using UnityEditor;
 using UnityEngine;
 #if ODIN_INSPECTOR
@@ -61,14 +62,25 @@ namespace XNodeEditor {
                 return;
             }
 
-            GUIHelper.PushLabelWidth( 84 );
-            objectTree.Draw( true );
+            GUIHelper.PushLabelWidth( EditorGUIUtility.labelWidth );
+            try {
 #if ODIN_INSPECTOR_3
-            objectTree.EndDraw();
+                if (Event.current.type == EventType.Layout) RefreshInvalidUnityDrawers();
+                objectTree.DrawProperties();
 #else
-            InspectorUtilities.EndDrawPropertyTree(objectTree);
+                objectTree.Draw( true );
 #endif
-            GUIHelper.PopLabelWidth();
+            } finally {
+                try {
+#if ODIN_INSPECTOR_3
+                    objectTree.EndDraw();
+#else
+                    InspectorUtilities.EndDrawPropertyTree(objectTree);
+#endif
+                } finally {
+                    GUIHelper.PopLabelWidth();
+                }
+            }
 #else
 
             // Iterate through serialized properties and draw them like the Inspector (But with ports)
@@ -102,11 +114,91 @@ namespace XNodeEditor {
 #endif
         }
 
+#if ODIN_INSPECTOR_3
+        private static readonly FieldInfo unityPropertyDrawersField = typeof(UnityEditor.Editor).Assembly
+            .GetType("UnityEditor.PropertyHandler")?.GetField("m_PropertyDrawers", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly Dictionary<Type, FieldInfo> unityHandlerFields = new Dictionary<Type, FieldInfo>();
+
+        private void RefreshInvalidUnityDrawers() {
+            if (unityPropertyDrawersField == null) return;
+
+            List<InspectorProperty> invalidProperties = null;
+            foreach (InspectorProperty property in objectTree.EnumerateTree(true, true)) {
+                foreach (OdinDrawer drawer in property.GetActiveDrawerChain().BakedDrawerArray) {
+                    Type drawerType = drawer.GetType();
+                    if (drawerType.Assembly != typeof(PropertyTree).Assembly) continue;
+                    FieldInfo handlerField;
+                    if (!unityHandlerFields.TryGetValue(drawerType, out handlerField)) {
+                        FieldInfo drawerField = drawerType.GetField("drawer", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        handlerField = drawerField != null && typeof(PropertyDrawer).IsAssignableFrom(drawerField.FieldType)
+                            ? drawerType.GetField("propertyHandler", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                            : null;
+                        unityHandlerFields.Add(drawerType, handlerField);
+                    }
+                    if (handlerField == null) continue;
+                    object handler = handlerField.GetValue(drawer);
+                    if (handler == null || !unityPropertyDrawersField.DeclaringType.IsInstanceOfType(handler)) continue;
+
+                    // Inspector rebuilds can dispose Unity's cached handler while Odin still holds it.
+                    System.Collections.IList drawers = unityPropertyDrawersField.GetValue(handler) as System.Collections.IList;
+                    if (drawers == null || drawers.Count != 0) continue;
+                    if (invalidProperties == null) invalidProperties = new List<InspectorProperty>();
+                    if (!invalidProperties.Any(parent => parent.IsParentOf(property))) invalidProperties.Add(property);
+                    break;
+                }
+            }
+
+            // Refresh after enumeration, at a Layout boundary, without discarding the whole tree.
+            if (invalidProperties != null) {
+                foreach (InspectorProperty property in invalidProperties) property.RefreshSetup();
+            }
+        }
+#endif
+
         public virtual int GetWidth() {
             Type type = target.GetType();
             int width;
             if (type.TryGetAttributeWidth(out width)) return width;
             else return 208;
+        }
+
+        /// <summary> Fit visible field labels within the node while leaving room for their values. </summary>
+        public virtual float GetLabelWidth() {
+            // Updating a SerializedObject discards pending edits from custom editors.
+            if (!serializedObject.hasModifiedProperties) serializedObject.UpdateIfRequiredOrScript();
+
+            float labelWidth = 84f;
+            float indentWidth;
+            int previousIndent = EditorGUI.indentLevel;
+            try {
+                EditorGUI.indentLevel = 1;
+                indentWidth = EditorGUI.IndentedRect(new Rect()).x;
+            } finally {
+                EditorGUI.indentLevel = previousIndent;
+            }
+
+            GUIContent label = new GUIContent();
+            HashSet<long> visitedReferences = new HashSet<long>();
+            using (SerializedProperty iterator = serializedObject.GetIterator()) {
+                bool enterChildren = true;
+                while (iterator.NextVisible(enterChildren)) {
+                    // Measure folded descendants too; Odin and Unity keep separate expansion states.
+                    enterChildren = true;
+                    string propertyName = iterator.name;
+                    if (iterator.depth == 0 && (propertyName == "m_Script" || propertyName == "graph" || propertyName == "position" || propertyName == "ports")) {
+                        enterChildren = false;
+                        continue;
+                    }
+                    // Managed references can contain cycles; only visit each object's children once.
+                    if (iterator.propertyType == SerializedPropertyType.ManagedReference && !visitedReferences.Add(iterator.managedReferenceId)) enterChildren = false;
+                    label.text = iterator.displayName;
+                    float indentation = (iterator.depth + (iterator.hasVisibleChildren ? 1 : 0)) * indentWidth;
+                    labelWidth = Mathf.Max(labelWidth, EditorStyles.label.CalcSize(label).x + indentation + 8f);
+                }
+            }
+
+            float maxLabelWidth = Mathf.Max(1f, GetWidth() - GetBodyStyle().padding.horizontal - 64f);
+            return Mathf.Min(labelWidth, maxLabelWidth);
         }
 
         /// <summary> Returns color for target node </summary>

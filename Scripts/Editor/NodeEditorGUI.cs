@@ -464,9 +464,6 @@ namespace XNodeEditor {
 
                 NodeEditor.portPositions.Clear();
 
-                // Set default label width. This is potentially overridden in OnBodyGUI
-                EditorGUIUtility.labelWidth = 84;
-
                 //Get node position
                 Vector2 nodePos = GridToWindowPositionNoClipped(node.position);
 
@@ -492,9 +489,17 @@ namespace XNodeEditor {
                 GUI.color = guiColor;
                 EditorGUI.BeginChangeCheck();
 
-                //Draw node contents
-                nodeEditor.OnHeaderGUI();
-                nodeEditor.OnBodyGUI();
+                float previousLabelWidth = EditorGUIUtility.labelWidth;
+                try {
+                    // Set default label width. This is potentially overridden in OnBodyGUI
+                    EditorGUIUtility.labelWidth = nodeEditor.GetLabelWidth();
+
+                    //Draw node contents
+                    nodeEditor.OnHeaderGUI();
+                    nodeEditor.OnBodyGUI();
+                } finally {
+                    EditorGUIUtility.labelWidth = previousLabelWidth;
+                }
 
                 //If user changed a value, notify other scripts through onUpdateNode
                 if (EditorGUI.EndChangeCheck()) {
